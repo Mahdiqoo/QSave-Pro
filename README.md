@@ -7,7 +7,7 @@
 Rotating quicksaves, global hotkeys, undo-restore safety nets, and a slick gallery UI — for the games that never bothered to add a quicksave slot of their own.
 
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-informational)](#-installation)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)](#-installation)
 [![License: Custom](https://img.shields.io/badge/license-custom%20(no%20redistribution)-red.svg)](LICENSE)
 [![GitHub](https://img.shields.io/badge/GitHub-Mahdiqoo-181717?logo=github)](https://github.com/Mahdiqoo)
 [![Nexus Mods](https://img.shields.io/badge/Nexus%20Mods-Mahdi2401-D98F40?logo=nexusmods&logoColor=white)](https://www.nexusmods.com/users/Mahdi2401)
@@ -71,7 +71,7 @@ python qsave.py
 
 > **Global hotkeys need elevated input access.** On Windows, run as Administrator if hotkeys don't register. On Linux, run with `sudo` or add your user to the `input` group.
 >
-> **Screenshots on Linux/X11** require `scrot` to be installed (`sudo apt install scrot`).
+> **Screenshots on Linux** use Pillow's own screen grabber: on X11 the standard pip Pillow wheel works out of the box (XCB), and on Wayland you need `gnome-screenshot`, `grim`, or `spectacle` installed. (`scrot` is *not* used.)
 
 ### Building a standalone executable
 QSave Pro auto-detects when it's frozen and keeps its data folder next to the `.exe` instead of a temp directory, so it's PyInstaller-ready out of the box:

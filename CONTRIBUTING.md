@@ -20,6 +20,14 @@ python qsave.py
 
 There's no build step — it's a plain Python script. Test manually by pointing a preset at a scratch folder before testing against a real game save.
 
+Headless engine tests (no display or dependencies needed — tkinter is stubbed) live in `tests/test_core.py`:
+
+```bash
+python tests/test_core.py
+```
+
+If your change touches the save/restore engine, ZIP import/export, or config handling, please keep those tests passing and add a new check when one fits.
+
 ## Code style
 
 - Keep the file's existing section headers (`# === N. SECTION NAME ===`) and add new code under the most relevant one, or create a new section if it doesn't fit.
