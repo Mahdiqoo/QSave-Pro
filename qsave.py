@@ -37,7 +37,9 @@ Notes
   * Global hotkeys read raw input system-wide: on Windows you may need to run
     as Administrator; on Linux run with sudo or be in the `input` group.
   * Screenshots use PIL.ImageGrab (Windows/macOS out of the box; on Linux/X11
-    install `scrot`). Everything still works without Pillow, just without images.
+    the standard pip Pillow wheel works via XCB, and Wayland sessions need
+    gnome-screenshot, grim or spectacle installed — QSave never calls scrot).
+    Everything still works without Pillow, just without images.
   * Sounds are tiny WAV files generated on first run and played with the OS
     player, so there are no extra audio dependencies.
 """
@@ -95,7 +97,6 @@ except Exception:                                    # pragma: no cover
 
 APP_NAME = "QSave Pro"
 APP_VERSION = "2.0"
-APP_DEVELOPER = "Mahdiqoo"
 APP_DEVELOPER_GITHUB = "Mahdiqoo"
 APP_DEVELOPER_NEXUSMODS = "Mahdi2401"
 
@@ -269,10 +270,6 @@ PALETTE = {
     "TOAST_TEXT": "#FBF9F5",
 }
 
-# Consistent spacing scale (px) used by the reorganised layout code below.
-SPACE = {"xs": 4, "sm": 8, "md": 14, "lg": 20, "xl": 28}
-
-
 class Theme:
     """Global theme holder. Attributes are (re)assigned by apply()."""
 
@@ -318,7 +315,6 @@ class Theme:
         cls.F_TINY = (base, 8)
         cls.F_TINY_B = (base, 8, "bold")
         cls.F_GLYPH = (base, 13)
-        cls.F_BIG_GLYPH = (base, 32)
         cls.F_MONO = (mono, 9)
         cls.F_EYEBROW = (base, 9, "bold")   # small caps-style section labels
 
@@ -418,7 +414,13 @@ def rel_time(iso_ts):
 
 
 def now_iso():
-    return datetime.now().isoformat(timespec="seconds")
+    # Microsecond precision matters: slot ordering ("restore latest",
+    # rotation victim, rewind history) is done by comparing these strings,
+    # and with whole-second precision two saves made inside the same second
+    # tie — making "latest" an arbitrary pick. Older second-precision stamps
+    # still sort correctly against these (a shorter ISO prefix sorts before
+    # its own fractional extension).
+    return datetime.now().isoformat(timespec="microseconds")
 
 
 def win_documents_dir():
@@ -451,10 +453,11 @@ def win_documents_dir():
 def open_in_file_manager(path):
     if not path:
         return False, "No path."
-    try:
-        os.makedirs(path, exist_ok=True)
-    except Exception:
-        pass
+    # Never create the folder here: silently creating a missing *game* save
+    # folder would hide the fact that the path is wrong. Callers that
+    # want QSave-managed folders auto-created use open_managed_folder().
+    if not os.path.isdir(path):
+        return False, f"Folder does not exist: {path}"
     try:
         system = platform.system()
         if system == "Windows":
@@ -466,6 +469,17 @@ def open_in_file_manager(path):
         return True, "Opened folder."
     except Exception as e:
         return False, f"Could not open folder: {e}"
+
+
+def open_managed_folder(path):
+    """Open one of QSave's own folders (a preset or slot folder under QSaves/).
+    Unlike the game's own save folder these belong to QSave, so creating the
+    folder when it doesn't exist yet is harmless and expected."""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        pass
+    return open_in_file_manager(path)
 
 
 def center_on(win, parent=None):
@@ -565,14 +579,29 @@ def atomic_write_json(path, data):
 
 
 def load_config():
+    """Load the config, returning (config, warning).
+
+    `warning` carries a user-facing message when an existing config file was
+    unreadable and had to be reset — presets are still recovered from the
+    QSaves folder where possible (see discover_presets_from_disk), but the
+    user should know their settings fell back to defaults instead of losing
+    that information silently.
+    """
     data = {"presets": [], "settings": {}}
+    warning = None
     is_new_install = not os.path.exists(CONFIG_FILE)
     if not is_new_install:
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f) or data
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError("config root is not a JSON object")
+            data = loaded
         except Exception:
-            pass
+            warning = ("qsave_config.json could not be read and was reset. Game presets "
+                       "were recovered from the QSaves folder where possible, but "
+                       "settings are back to their defaults.")
+            data = {"presets": [], "settings": {}}
     data.setdefault("presets", [])
     raw_settings = data.get("settings") or {}
     data["settings"] = merge_settings(raw_settings)
@@ -590,18 +619,34 @@ def load_config():
         data["presets"] += [normalize_preset(p, data["settings"]) for p in recovered]
         save_config(data)  # persist right away so the recovery sticks and isn't redone every launch
 
-    return data
+    return data, warning
 
 
 def save_config(config):
+    """Write the config; returns False (and logs) instead of failing silently
+    when the file can't be written, so the UI can warn the user once."""
     try:
         atomic_write_json(CONFIG_FILE, config)
+        return True
     except Exception as e:
         print("Could not write config:", e)
+        log_to_file(f"ERROR: could not write config: {e}")
+        return False
+
+
+LOG_MAX_BYTES = 2 * 1024 * 1024   # rotate the activity log once it grows past this
 
 
 def log_to_file(text):
     try:
+        # Simple rotation: once the log outgrows LOG_MAX_BYTES, move it to
+        # <name>.1 (replacing any previous rotation) and start fresh, so the
+        # file can't grow without bound next to the script.
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_BYTES:
+            try:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            except OSError:
+                pass
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(f"{now_iso()}  {text}\n")
     except Exception:
@@ -1101,10 +1146,15 @@ def copy_into(src_dir, dst_dir, clean=False):
 
 
 def perform_quicksave(preset, kind="quick", pinned=False, label="",
-                      screenshot_fn=None, excludes=None):
+                      screenshot_fn=None, screenshot_tmp=None, excludes=None):
     """Copy the game's save folder into the next / oldest rotating slot.
 
     Returns (ok, message, slot_dict_or_None).
+
+    The screenshot can be provided two ways: `screenshot_tmp` — a path to an
+    already-captured PNG (the app captures on the UI thread *before* handing
+    the heavy copy to a worker thread), or `screenshot_fn`, which is called
+    here to capture one.
     """
     save_path = preset.get("save_path")
     if not save_path or not os.path.isdir(save_path):
@@ -1117,8 +1167,8 @@ def perform_quicksave(preset, kind="quick", pinned=False, label="",
     # image shows the moment the hotkey was pressed instead of whatever is
     # on screen a second or two later - and so every single save (quick or
     # auto) gets its own fresh frame rather than reusing an older file.
-    shot_tmp = None
-    if screenshot_fn is not None:
+    shot_tmp = screenshot_tmp if (screenshot_tmp and os.path.isfile(screenshot_tmp)) else None
+    if shot_tmp is None and screenshot_fn is not None:
         try:
             fd, shot_tmp = tempfile.mkstemp(prefix=".qsave_shot_", suffix=".png", dir=d)
             os.close(fd)
@@ -1268,10 +1318,6 @@ def make_undo_snapshot(preset, excludes=None):
     return True
 
 
-def has_undo(preset):
-    return bool(undo_entries(preset))
-
-
 def undo_count(preset):
     return len(undo_entries(preset))
 
@@ -1305,22 +1351,23 @@ def ensure_original_backup(preset, excludes=None):
 
 
 def restore_original(preset, make_undo=True):
+    """Same (ok, message, slot_or_None) shape as restore_slot."""
     src = original_folder(preset)
     save_path = preset.get("save_path")
     if not has_original_backup(preset):
-        return False, f"No original backup exists for '{preset['name']}' yet."
+        return False, f"No original backup exists for '{preset['name']}' yet.", None
     if not save_path or not os.path.isdir(save_path):
-        return False, f"'{preset['name']}': save folder is not set or missing."
+        return False, f"'{preset['name']}': save folder is not set or missing.", None
     if make_undo:
         excludes = parse_excludes(preset.get("exclude", ""))
         if not make_undo_snapshot(preset, excludes):
             return False, ("Restore stopped: couldn't create the safety snapshot, "
-                           "so nothing was overwritten.")
+                           "so nothing was overwritten."), None
     try:
         copy_into(src, save_path, clean=bool(preset.get("clean_restore")))
     except Exception as e:
-        return False, f"Restore failed: {e}"
-    return True, f"Restored the original (pre-QSave) save for '{preset['name']}'."
+        return False, f"Restore failed: {e}", None
+    return True, f"Restored the original (pre-QSave) save for '{preset['name']}'.", None
 
 
 def restore_slot(preset, slot_num=None, make_undo=True):
@@ -1370,18 +1417,19 @@ def restore_slot(preset, slot_num=None, make_undo=True):
 
 
 def undo_restore(preset):
+    """Same (ok, message, slot_or_None) shape as restore_slot."""
     entries = undo_entries(preset)
     save_path = preset.get("save_path")
     if not entries:
-        return False, "Nothing to undo — no safety snapshot found."
+        return False, "Nothing to undo — no safety snapshot found.", None
     if not save_path or not os.path.isdir(save_path):
-        return False, f"'{preset['name']}': save folder is not set or missing."
+        return False, f"'{preset['name']}': save folder is not set or missing.", None
     entry = entries[0]
     src = undo_folder(preset, entry)
     try:
         copy_into(src, save_path, clean=bool(preset.get("clean_restore")))
     except Exception as e:
-        return False, f"Undo failed: {e}"
+        return False, f"Undo failed: {e}", None
     meta = load_meta(preset)
     stack = [e for e in (meta.get("undo_stack") or [])
              if isinstance(e, dict) and e.get("folder") != entry.get("folder")]
@@ -1391,7 +1439,7 @@ def undo_restore(preset):
     shutil.rmtree(src, ignore_errors=True)
     left = len(undo_entries(preset, meta))
     tail = f" ({left} undo step(s) left)" if left else ""
-    return True, f"Undid the last restore for '{preset['name']}'.{tail}"
+    return True, f"Undid the last restore for '{preset['name']}'.{tail}", None
 
 
 def delete_slot(preset, slot_num):
@@ -1424,7 +1472,12 @@ def export_slot_zip(preset, slot, dest):
             for root, _dirs, files in os.walk(folder):
                 for fn in files:
                     full = os.path.join(root, fn)
-                    z.write(full, os.path.join("save", os.path.relpath(full, folder)))
+                    # ZIP entry names must use forward slashes on every OS —
+                    # os.path.join/os.path.relpath produce backslashes on
+                    # Windows, which other tools (and QSave itself on Linux)
+                    # would treat as literal characters in the file name.
+                    rel = os.path.relpath(full, folder).replace(os.sep, "/")
+                    z.write(full, "save/" + rel)
             shot = slot.get("screenshot")
             if shot:
                 p = os.path.join(preset_dir(preset), shot)
@@ -1437,24 +1490,53 @@ def export_slot_zip(preset, slot, dest):
         return False, f"Export failed: {e}"
 
 
-def _safe_extract_zip(zip_path, dest_dir):
-    """Extract `zip_path` into `dest_dir`, refusing any entry whose path
-    would land outside `dest_dir`.
+MAX_IMPORT_BYTES = 64 * 1024 ** 3     # refuse imports claiming more than 64 GB
+MAX_IMPORT_FILES = 200_000            # and archives with unreasonable file counts
 
-    A ZIP entry name containing '..' segments or an absolute path (a
-    "zip slip") can otherwise make zipfile.extractall write files anywhere
-    on disk that the process has permission to touch — a real risk here
-    since imported ZIPs are files the user picked up from wherever
-    (a friend, a mod site, cloud storage), not something QSave produced
-    itself.
+
+def _safe_extract_zip(zip_path, dest_dir, max_bytes=MAX_IMPORT_BYTES, max_files=MAX_IMPORT_FILES):
+    """Extract `zip_path` into `dest_dir`, refusing:
+      * any entry whose path would land outside `dest_dir` ("zip slip"),
+      * archives with more than `max_files` entries,
+      * archives whose declared or actually-extracted size exceeds `max_bytes`
+        ("zip bomb" protection).
+
+    A ZIP entry name containing '..' segments or an absolute path can
+    otherwise make extraction write files anywhere on disk that the process
+    has permission to touch — a real risk here since imported ZIPs are files
+    the user picked up from wherever (a friend, a mod site, cloud storage),
+    not something QSave produced itself.
     """
     dest_dir = os.path.abspath(dest_dir)
+    os.makedirs(dest_dir, exist_ok=True)
+    total_bytes = 0
+    file_count = 0
     with zipfile.ZipFile(zip_path) as z:
         for member in z.infolist():
             target_path = os.path.abspath(os.path.join(dest_dir, member.filename))
             if target_path != dest_dir and not target_path.startswith(dest_dir + os.sep):
                 raise ValueError(f"Refusing to extract unsafe path in ZIP: {member.filename!r}")
-        z.extractall(dest_dir)
+            if member.is_dir():
+                os.makedirs(target_path, exist_ok=True)
+                continue
+            file_count += 1
+            if file_count > max_files:
+                raise ValueError("ZIP contains too many files to import safely.")
+            total_bytes += max(0, member.file_size)
+            if total_bytes > max_bytes:
+                raise ValueError("ZIP is too large to import safely.")
+            parent = os.path.dirname(target_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            # Stream member-by-member instead of extractall, so a header that
+            # lies about the uncompressed size can't sneak past the cap above:
+            # we count the bytes we actually write.
+            with z.open(member) as src, open(target_path, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
 
 
 def import_zip_as_slot(preset, zip_path):
@@ -1481,7 +1563,10 @@ def import_zip_as_slot(preset, zip_path):
     shot_src = os.path.join(tmp, "screenshot.png")
     if os.path.isfile(shot_src):
         os.makedirs(preset_img_dir(preset), exist_ok=True)
-        shot_rel = os.path.join(IMG_SUBDIR, f"quick_{slot_num}.png")
+        # Unique file name per import — the same rationale as in
+        # perform_quicksave: recycled deterministic names make stale
+        # thumbnail caches (ours and the OS's) possible.
+        shot_rel = os.path.join(IMG_SUBDIR, f"import_{slot_num}_{uuid.uuid4().hex[:8]}.png")
         try:
             shutil.copy2(shot_src, os.path.join(preset_dir(preset), shot_rel))
         except Exception:
@@ -1640,13 +1725,20 @@ def suggest_save_dirs(query, stop_event=None, limit=60):
                     except OSError:
                         continue
                     low = e.name.lower()
-                    # Require every typed word to appear, not just any single one.
-                    # A loose "any token" match lets a generic short word (like
-                    # "and" or "ii" in a multi-word game name) match unrelated
-                    # folders all over Documents — those false positives were
-                    # eating into the per-root hit budget below and starving out
-                    # the real match before it was ever reached.
-                    if not tokens or all(t in low for t in tokens):
+                    if tokens:
+                        # Require every typed word to appear, not just any single
+                        # one. A loose "any token" match lets a generic short word
+                        # (like "and" or "ii" in a multi-word game name) match
+                        # unrelated folders all over Documents — those false
+                        # positives were eating into the per-root hit budget below
+                        # and starving out the real match before it was reached.
+                        matched = all(t in low for t in tokens)
+                    else:
+                        # No usable query: matching *every* folder on disk used to
+                        # flood the results with noise. Keep only folders whose
+                        # name already sounds like a save location instead.
+                        matched = any(h in low for h in ("save", "my games"))
+                    if matched:
                         hits.append(e.path)
                         root_hits.append(e.path)
                     if depth + 1 <= 4:
@@ -1681,6 +1773,20 @@ def round_rect(canvas, x1, y1, x2, y2, r, **kwargs):
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
     return canvas.create_polygon(pts, smooth=True, **kwargs)
+
+
+_FONT_CACHE = {}
+
+
+def _font_obj(spec):
+    """One shared tkfont.Font per font spec. RoundButton re-renders on every
+    hover frame, and allocating a fresh Font object each time wasted work."""
+    key = tuple(spec) if isinstance(spec, (tuple, list)) else spec
+    f = _FONT_CACHE.get(key)
+    if f is None:
+        f = tkfont.Font(font=spec)
+        _FONT_CACHE[key] = f
+    return f
 
 
 class Tooltip:
@@ -1786,7 +1892,7 @@ class RoundButton(tk.Canvas):
     def _render(self):
         self.delete("all")
         label = self._label()
-        f = tkfont.Font(font=self.font)
+        f = _font_obj(self.font)
         w = self._fixed_width or (f.measure(label) + self.pad * 2)
         w = max(w, self.height)
         self.configure(width=w, height=self.height, bg=self._parent_bg,
@@ -1953,6 +2059,15 @@ class Input(tk.Frame):
 
 
 class ScrollArea(tk.Frame):
+    # Mouse-wheel routing uses bind_all (global), so at most ONE area may own
+    # those bindings at any time. The owner is tracked at class level and the
+    # bindings are released when the owning area is destroyed — a destroyed
+    # widget never receives <Leave>, and leaving the global bindings pointing
+    # at dead widgets used to break wheel scrolling app-wide after any
+    # re-render of the gallery.
+    _wheel_owner = None
+    _WHEEL_SEQS = ("<MouseWheel>", "<Button-4>", "<Button-5>")
+
     def __init__(self, parent, bg=None):
         bg = bg or parent.cget("background")
         super().__init__(parent, bg=bg)
@@ -1985,18 +2100,39 @@ class ScrollArea(tk.Frame):
         self.canvas.itemconfigure(self._win, width=e.width)
 
     def _bind_wheel(self, _e=None):
-        self.canvas.bind_all("<MouseWheel>", self._wheel)
-        self.canvas.bind_all("<Button-4>", self._wheel)
-        self.canvas.bind_all("<Button-5>", self._wheel)
+        ScrollArea._wheel_owner = self
+        for seq in self._WHEEL_SEQS:
+            self.canvas.bind_all(seq, self._wheel)
 
     def _unbind_wheel(self, _e=None):
-        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        # Only the current owner may clear the global bindings — if the
+        # pointer moved straight into another ScrollArea, that one has
+        # already re-bound them and we must not wipe its handler.
+        if ScrollArea._wheel_owner is not self:
+            return
+        ScrollArea._wheel_owner = None
+        for seq in self._WHEEL_SEQS:
             try:
                 self.canvas.unbind_all(seq)
             except Exception:
                 pass
 
+    def destroy(self):
+        if ScrollArea._wheel_owner is self:
+            ScrollArea._wheel_owner = None
+            for seq in self._WHEEL_SEQS:
+                try:
+                    self.canvas.unbind_all(seq)
+                except Exception:
+                    pass
+        super().destroy()
+
     def _wheel(self, e):
+        try:
+            if not self.canvas.winfo_exists():
+                return
+        except Exception:
+            return
         if self.inner.winfo_reqheight() <= self.canvas.winfo_height():
             return
         if getattr(e, "num", None) == 4:
@@ -2010,14 +2146,18 @@ class ScrollArea(tk.Frame):
                 delta = -1 if step > 0 else 1
         self.canvas.yview_scroll(delta, "units")
 
-    def scroll_top(self):
-        self.canvas.yview_moveto(0)
-
 
 def chip(parent, text, fg=None, bg=None, font=None, padx=8, pady=2):
     return tk.Label(parent, text=text, fg=fg or Theme.TEXT_SOFT,
                     bg=bg or Theme.PANEL_ALT, font=font or Theme.F_TINY_B,
                     padx=padx, pady=pady)
+
+
+def _fit_toast(text, limit):
+    """Toast text is drawn on a fixed-width canvas with no wrapping, so long
+    strings must be cut with an ellipsis instead of overflowing the box."""
+    text = str(text)
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 class ToastManager:
@@ -2032,6 +2172,9 @@ class ToastManager:
         if not self.app.settings.get("toasts", True):
             return
         self._destroy()
+        title = _fit_toast(title, 52)
+        if message:
+            message = _fit_toast(message, 64)
         colors = {"info": Theme.ACCENT, "ok": Theme.OK,
                   "warn": Theme.WARN, "error": Theme.DANGER}
         stripe = colors.get(kind, Theme.ACCENT)
@@ -2318,6 +2461,7 @@ class HotkeyDialog(Dialog):
 
     def __init__(self, parent, current=""):
         super().__init__(parent, "Record hotkey")
+        self._closed = False
         self.header("Press a key combination",
                     "Hold modifiers (Ctrl / Alt / Shift) and press a key.\n"
                     "The combination is captured as soon as you release it.")
@@ -2339,12 +2483,36 @@ class HotkeyDialog(Dialog):
             combo = keyboard.read_hotkey(suppress=False)
         except Exception:
             combo = None
-        if combo:
-            self.after(0, lambda: self._done(combo))
+            # read_hotkey bails immediately when raw input isn't available
+            # (e.g. no Administrator rights on Windows, no input-group
+            # membership on Linux) — say so instead of waiting forever.
+            if not self._closed:
+                try:
+                    self.after(0, self._capture_failed)
+                except Exception:
+                    pass
+        # If the dialog was cancelled while capture was running, read_hotkey
+        # still returns eventually — drop the result quietly instead of
+        # touching a destroyed window from this thread.
+        if combo and not self._closed:
+            try:
+                self.after(0, lambda: self._done(combo))
+            except Exception:
+                pass
+
+    def _capture_failed(self):
+        if self.winfo_exists():
+            self.display.configure(text="capture failed — type it manually", fg=Theme.DANGER)
 
     def _done(self, combo):
+        if not self.winfo_exists():
+            return
         self.result = combo
         self.on_cancel()
+
+    def on_cancel(self):
+        self._closed = True
+        super().on_cancel()
 
 
 def record_hotkey(parent, current=""):
@@ -2475,7 +2643,10 @@ class PresetDialog(Dialog):
         self.save_key_var = tk.StringVar(value=preset["save_key"] if preset else DEFAULT_SAVE_KEY)
         self.restore_key_var = tk.StringVar(value=preset["restore_key"] if preset else DEFAULT_RESTORE_KEY)
         self.exclude_var = tk.StringVar(value=preset.get("exclude", "") if preset else "")
-        self.color_var = tk.StringVar(value=preset.get("color", PRESET_COLORS[0]) if preset else PRESET_COLORS[0])
+        # New presets cycle through the palette instead of all starting on
+        # the same colour.
+        default_color = PRESET_COLORS[len(self.existing) % len(PRESET_COLORS)]
+        self.color_var = tk.StringVar(value=preset.get("color", PRESET_COLORS[0]) if preset else default_color)
         self.enabled_var = tk.BooleanVar(value=preset.get("enabled", True) if preset else True)
         self.clean_var = tk.BooleanVar(value=preset.get("clean_restore", False) if preset else False)
 
@@ -2665,12 +2836,24 @@ class PresetDialog(Dialog):
         elif not os.path.isdir(p):
             self.path_info.configure(text="⚠  This folder does not exist.", fg=Theme.DANGER)
         else:
+            # Read the Tk variables HERE, on the main thread — the worker
+            # below must not touch Tk state at all.
+            excludes_text = self.exclude_var.get()
+
             def work():
-                size, files = dir_stats(p, parse_excludes(self.exclude_var.get()))
+                size, files = dir_stats(p, parse_excludes(excludes_text))
                 txt = f"✓  {files} file(s) · {human_size(size)} will be copied per slot"
-                if self.winfo_exists():
-                    self.after(0, lambda: self.path_info.configure(text=txt, fg=Theme.OK))
+                try:
+                    self.after(0, lambda: self._apply_path_info(txt))
+                except Exception:
+                    pass
+
             threading.Thread(target=work, daemon=True).start()
+
+    def _apply_path_info(self, txt):
+        # Back on the main thread, where winfo_exists()/configure() belong.
+        if self.winfo_exists():
+            self.path_info.configure(text=txt, fg=Theme.OK)
 
     def _browse(self):
         d = filedialog.askdirectory(title="Select the game's save folder", parent=self)
@@ -2937,16 +3120,42 @@ class SettingsDialog(Dialog):
                 bg=Theme.PANEL, fg=Theme.TEXT_MUTED, font=Theme.F_TINY,
                 justify="left", wraplength=440).pack(anchor="w", pady=(4, 0))
 
+    NUMERIC_KEYS = ("capture_delay_ms", "screenshot_max_width", "autosave_minutes", "autosave_max_default")
+
     def _apply(self):
+        # Spinboxes only constrain their arrow buttons — anything can be
+        # typed into them. Validate before applying so a non-numeric field is
+        # reported instead of being silently skipped while the toast claims
+        # everything was applied.
+        bad = []
+        for k in self.NUMERIC_KEYS:
+            try:
+                self.vars[k].get()
+            except Exception:
+                bad.append(k)
+        if bad:
+            messagebox.showerror("Invalid input",
+                                 "These settings must be numbers:\n  " + "\n  ".join(bad),
+                                 parent=self)
+            return
         for k, v in self.vars.items():
             try:
                 self.app.settings[k] = v.get()
             except Exception:
                 pass
+        # Clamp typed values to sane ranges.
+        s = self.app.settings
+        s["capture_delay_ms"] = max(0, min(30000, int(s["capture_delay_ms"])))
+        s["screenshot_max_width"] = max(64, min(7680, int(s["screenshot_max_width"])))
+        s["autosave_minutes"] = max(1, min(1440, int(s["autosave_minutes"])))
+        s["autosave_max_default"] = max(1, min(99, int(s["autosave_max_default"])))
         self.app.settings["global_hotkeys"] = {k: v.get().strip().lower() for k, v in self.gh.items()}
         self.app.save_all()
         self.app.apply_window_flags()
         self.app.rebind_hotkeys()
+        # Global hotkey edits must take effect immediately too — rebind_hotkeys
+        # only covers the per-preset save/restore keys.
+        self.app.bind_global_hotkeys()
         self.app.refresh_pills()
         self.app.render_content()
         self.app.toast.show("Settings applied", kind="ok")
@@ -3347,6 +3556,7 @@ class SlotDialog(Dialog):
 
         f = self.footer()
         RoundButton(f, text="Restore this save", kind="primary",
+                    tooltip="Overwrites the live save folder — close the game first if it's running",
                     command=self._restore).pack(side="right")
         RoundButton(f, text="Delete", kind="danger",
                     command=self._delete).pack(side="right", padx=(0, 8))
@@ -3356,7 +3566,7 @@ class SlotDialog(Dialog):
         RoundButton(f, text=pin_text, icon="★", kind="soft" if slot.get("pinned") else "secondary",
                     command=self._toggle_pin).pack(side="left")
         RoundButton(f, text="Open folder", kind="ghost",
-                    command=lambda: open_in_file_manager(slot_folder(self.preset, slot["slot"]))
+                    command=lambda: open_managed_folder(slot_folder(self.preset, slot["slot"]))
                     ).pack(side="left", padx=(8, 0))
 
     # ---------- helpers ----------
@@ -3447,7 +3657,7 @@ class App(tk.Tk):
         os.makedirs(QSAVES_DIR, exist_ok=True)
         generate_sounds()
 
-        self.config_data = load_config()
+        self.config_data, self._config_warning = load_config()
         self.presets = self.config_data["presets"]
         self.settings = self.config_data["settings"]
         # Presets created before this recovery feature existed only got their
@@ -3496,11 +3706,22 @@ class App(tk.Tk):
         self._activity_log = deque(maxlen=200)
 
         self._window_has_focus = False
+        self._window_mapped = True       # tracked via <Map>/<Unmap>; safe to read from hotkey threads
         self._focus_grace_until = 0.0    # ignore our own focus right after a capture
         self._hotkey_last_fire = {}
 
+        self._io_locks = {}              # preset_id -> Lock serializing its save/restore IO
+        self._config_warned = False
+        self._game_scan_running = False
+
+        self.search_input = None         # set by _build_ui; search reads go through it
+
         self.toast = ToastManager(self)
         self.thumbs = ThumbLoader(self)
+
+        if self._config_warning:
+            warning = self._config_warning
+            self.after(600, lambda: self.toast.show("Settings were reset", warning, kind="warn"))
 
         self._build_ui()
         self.apply_window_flags()
@@ -3512,6 +3733,11 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind("<FocusIn>", self._on_window_focus_in, add="+")
         self.bind("<FocusOut>", self._on_window_focus_out, add="+")
+        # <Map>/<Unmap> keep a thread-safe record of window visibility, so
+        # the hotkey guard never needs to call Tk (self.state()) from the
+        # keyboard hook thread.
+        self.bind("<Map>", self._on_window_map, add="+")
+        self.bind("<Unmap>", self._on_window_unmap, add="+")
         self.search_var.trace_add("write", lambda *_: self.refresh_sidebar())
         self._start_autosave_loop()
         self._start_game_watch_loop()
@@ -3621,8 +3847,9 @@ class App(tk.Tk):
         srow.pack(fill="x", padx=16, pady=(18, 10))
         tk.Label(srow, text="YOUR GAMES", bg=Theme.SIDEBAR, fg=Theme.TEXT_MUTED,
                  font=Theme.F_EYEBROW).pack(anchor="w")
-        Input(sidebar, textvariable=self.search_var, placeholder="Search games…",
-              width=20, bg=Theme.SIDEBAR).pack(fill="x", padx=16, pady=(0, 10))
+        self.search_input = Input(sidebar, textvariable=self.search_var, placeholder="Search games…",
+                                  width=20, bg=Theme.SIDEBAR)
+        self.search_input.pack(fill="x", padx=16, pady=(0, 10))
 
         tk.Frame(sidebar, bg=Theme.DIVIDER, height=1).pack(fill="x", padx=16)
 
@@ -3660,7 +3887,11 @@ class App(tk.Tk):
     def refresh_sidebar(self):
         for w in self.sidebar_area.inner.winfo_children():
             w.destroy()
-        query = self.search_var.get().strip().lower()
+        # Read the query through the Input widget, NOT the raw variable:
+        # while its placeholder is showing, the bound variable contains the
+        # placeholder text ("Search games…"), and filtering by that used to
+        # leave the sidebar reading "No matches." on every startup.
+        query = (self.search_input.get() if self.search_input is not None else "").strip().lower()
         shown = [p for p in self.presets if not query or query in p["name"].lower()]
         if not shown:
             msg = "No games yet — click “Add game”." if not self.presets else "No matches."
@@ -3728,7 +3959,7 @@ class App(tk.Tk):
         m.add_command(label="Edit…", command=lambda: self.edit_preset(preset))
         m.add_command(label="Duplicate", command=lambda: self.duplicate_preset(preset))
         m.add_command(label="Open save folder", command=lambda: open_in_file_manager(preset["save_path"]))
-        m.add_command(label="Open quicksaves folder", command=lambda: open_in_file_manager(preset_dir(preset)))
+        m.add_command(label="Open quicksaves folder", command=lambda: open_managed_folder(preset_dir(preset)))
         m.add_separator()
         label = "Disable hotkeys" if preset.get("enabled", True) else "Enable hotkeys"
         m.add_command(label=label, command=lambda: self._toggle_preset_enabled(preset))
@@ -3980,6 +4211,7 @@ class App(tk.Tk):
         RoundButton(actions, text="Quicksave", icon="⤓", kind="primary", height=32,
                    command=lambda: self.do_quicksave(preset, kind="quick")).pack(side="left")
         RoundButton(actions, text="Restore latest", icon="⤒", kind="secondary", height=32,
+                   tooltip="Overwrites the live save folder — close the game first if it's running",
                    command=lambda: self.do_restore(preset)).pack(side="left", padx=6)
         RoundButton(actions, text="Archive…", icon="⭐", kind="soft", height=32,
                    command=lambda: self.do_archive(preset)).pack(side="left", padx=6)
@@ -4154,7 +4386,7 @@ class App(tk.Tk):
         m.add_command(label="Unpin" if slot.get("pinned") else "Pin",
                       command=lambda: self._toggle_slot_pin(preset, slot))
         m.add_command(label="Export ZIP…", command=lambda: self._export_from_menu(preset, slot))
-        m.add_command(label="Open folder", command=lambda: open_in_file_manager(slot_folder(preset, slot["slot"])))
+        m.add_command(label="Open folder", command=lambda: open_managed_folder(slot_folder(preset, slot["slot"])))
         m.add_separator()
         m.add_command(label="Delete…", command=lambda: self._delete_from_menu(preset, slot))
         try:
@@ -4208,8 +4440,49 @@ class App(tk.Tk):
         self.do_quicksave(preset, kind="manual", pinned=True, label=label)
 
     # ------------------------------------------------------------------ #
-    # Save / Restore actions (hotkey-safe: always hop to the main thread)
+    # Save / Restore actions (hotkey-safe: always hop to the main thread).
+    # The heavy file copying then runs on a worker thread so the UI keeps
+    # responding even for multi-GB save folders; only the result handling
+    # (toasts, sounds, redraws, config writes) hops back to the main thread.
     # ------------------------------------------------------------------ #
+    def _io_lock_for(self, pid):
+        return self._io_locks.setdefault(pid, threading.Lock())
+
+    def _run_io(self, pid, work, on_done, busy_title="One thing at a time", quiet_busy=False):
+        """Run `work()` on a worker thread — serialized per preset — and call
+        `on_done(result)` back on the main thread.
+
+        If an operation for this preset is still running, this one is skipped
+        (optionally with a toast): mashing a hotkey must not queue up a stack
+        of overlapping copies of the same save folder.
+        """
+        lock = self._io_lock_for(pid)
+        if not lock.acquire(blocking=False):
+            if not quiet_busy:
+                self.toast.show(busy_title,
+                                "QSave is still busy with the previous operation for this game.",
+                                kind="warn")
+            return
+
+        def runner():
+            try:
+                result = work()
+            except Exception as e:
+                result = (False, f"Unexpected error: {e}", None)
+
+            def finish():
+                try:
+                    on_done(result)
+                finally:
+                    lock.release()
+
+            try:
+                self.after(0, finish)
+            except Exception:
+                lock.release()
+
+        threading.Thread(target=runner, daemon=True).start()
+
     def do_quicksave(self, preset, kind="quick", pinned=False, label=""):
         self.after(0, lambda: self._do_quicksave_main(preset["id"], kind, pinned, label))
 
@@ -4217,40 +4490,66 @@ class App(tk.Tk):
         preset = self.find_preset(pid)
         if preset is None:
             return
-        screenshot_fn = None
+        # The screenshot is captured on the main thread FIRST (it may briefly
+        # hide/show this window), then handed to the worker as a finished
+        # file — so the image shows the moment the hotkey was pressed, not
+        # whatever is on screen after the copy finishes.
+        shot_tmp = None
         if self.settings.get("screenshots", True) and ImageGrab is not None:
-            screenshot_fn = self._capture_screenshot_hidden
+            try:
+                d = preset_dir(preset)
+                os.makedirs(d, exist_ok=True)
+                fd, shot_tmp = tempfile.mkstemp(prefix=".qsave_shot_", suffix=".png", dir=d)
+                os.close(fd)
+                if not self._capture_screenshot_hidden(shot_tmp):
+                    try:
+                        os.remove(shot_tmp)
+                    except OSError:
+                        pass
+                    shot_tmp = None
+            except Exception:
+                shot_tmp = None
         excludes = parse_excludes(preset.get("exclude", ""))
-        ok, msg, slot = perform_quicksave(preset, kind=kind, pinned=pinned, label=label,
-                                          screenshot_fn=screenshot_fn, excludes=excludes)
-        quiet = (kind == "auto")   # autosave runs silently: no sound, no toast popup
-        if ok:
-            prune_excess_slots(preset)
-            if kind == "auto":
-                prune_excess_autosaves(preset, self._effective_autosave_max(preset))
-            # Pruning above can delete other slots' screenshot files on disk,
-            # and this save just wrote a brand-new one of its own. Rather than
-            # tracking down every individual path that might now be stale,
-            # clear the whole thumbnail cache so nothing from a previous
-            # moment can ever be shown in place of this (or a later) save's
-            # own frame.
-            self.thumbs.invalidate()
-            self.save_all()
-            # A new slot changes what the rewind history even looks like,
-            # and the live save has moved on — any previous rewind/forward
-            # position is no longer meaningful, so drop it. Without this,
-            # a later rewind press could skip taking a fresh safety
-            # snapshot because it still looked like we were mid-rewind.
-            self.rewind_cursor.pop(pid, None)
-            if self.settings.get("sounds", True) and not quiet:
-                play_wav(SND_SAVE)
-        elif self.settings.get("sounds", True) and not quiet:
-            play_wav(SND_ERROR)
-        if not quiet:
-            self.toast.show(msg, kind="ok" if ok else "error")
-        self.set_status(msg)
-        if self.selected_id == pid:
-            self.render_content()
+
+        def work():
+            ok, msg, slot = perform_quicksave(preset, kind=kind, pinned=pinned, label=label,
+                                              screenshot_tmp=shot_tmp, excludes=excludes)
+            if ok:
+                prune_excess_slots(preset)
+                if kind == "auto":
+                    prune_excess_autosaves(preset, self._effective_autosave_max(preset))
+            return ok, msg, slot
+
+        def on_done(result):
+            ok, msg, _slot = result
+            quiet = (kind == "auto")   # autosave runs silently: no sound, no toast popup
+            if ok:
+                # Pruning above can delete other slots' screenshot files on
+                # disk, and this save just wrote a brand-new one of its own.
+                # Rather than tracking down every individual path that might
+                # now be stale, clear the whole thumbnail cache so nothing
+                # from a previous moment can ever be shown in place of this
+                # (or a later) save's own frame.
+                self.thumbs.invalidate()
+                self.save_all()
+                # A new slot changes what the rewind history even looks like,
+                # and the live save has moved on — any previous rewind/forward
+                # position is no longer meaningful, so drop it. Without this,
+                # a later rewind press could skip taking a fresh safety
+                # snapshot because it still looked like we were mid-rewind.
+                self.rewind_cursor.pop(pid, None)
+                if self.settings.get("sounds", True) and not quiet:
+                    play_wav(SND_SAVE)
+            elif self.settings.get("sounds", True) and not quiet:
+                play_wav(SND_ERROR)
+            if not quiet:
+                self.toast.show(msg, kind="ok" if ok else "error")
+            self.set_status(msg)
+            if self.selected_id == pid:
+                self.render_content()
+
+        self._run_io(pid, work, on_done, busy_title="Save already in progress",
+                     quiet_busy=(kind == "auto"))
 
     def do_restore(self, preset, slot_num=None):
         self.after(0, lambda: self._do_restore_main(preset["id"], slot_num))
@@ -4260,26 +4559,35 @@ class App(tk.Tk):
         if preset is None:
             return
         if self.settings.get("confirm_restore", False):
-            confirmed, _ = ask_confirm(self, "Restore quicksave",
-                                       f"Overwrite the live save for '{preset['name']}'?",
-                                       confirm_text="Restore", danger=False)
+            confirmed, _ = ask_confirm(
+                self, "Restore quicksave",
+                f"Overwrite the live save for '{preset['name']}'?\n\n"
+                "If the game is running, close it first so its files aren't locked.",
+                confirm_text="Restore", danger=False)
             if not confirmed:
                 return
         make_undo = self.settings.get("safety_snapshot", True)
-        ok, msg, _slot = restore_slot(preset, slot_num, make_undo=make_undo)
-        if ok:
-            self.save_all()
-            # This is a direct restore, not a rewind step — whatever
-            # position the rewind cursor was at no longer reflects reality.
-            self.rewind_cursor.pop(pid, None)
-            if self.settings.get("sounds", True):
-                play_wav(SND_RESTORE)
-        elif self.settings.get("sounds", True):
-            play_wav(SND_ERROR)
-        self.toast.show(msg, kind="ok" if ok else "error")
-        self.set_status(msg)
-        if self.selected_id == pid:
-            self.render_content()
+
+        def work():
+            return restore_slot(preset, slot_num, make_undo=make_undo)
+
+        def on_done(result):
+            ok, msg, _slot = result
+            if ok:
+                self.save_all()
+                # This is a direct restore, not a rewind step — whatever
+                # position the rewind cursor was at no longer reflects reality.
+                self.rewind_cursor.pop(pid, None)
+                if self.settings.get("sounds", True):
+                    play_wav(SND_RESTORE)
+            elif self.settings.get("sounds", True):
+                play_wav(SND_ERROR)
+            self.toast.show(msg, kind="ok" if ok else "error")
+            self.set_status(msg)
+            if self.selected_id == pid:
+                self.render_content()
+
+        self._run_io(pid, work, on_done, busy_title="Restore already in progress")
 
     def do_undo_restore(self, preset):
         self.after(0, lambda: self._do_undo_restore_main(preset["id"]))
@@ -4288,13 +4596,20 @@ class App(tk.Tk):
         preset = self.find_preset(pid)
         if preset is None:
             return
-        ok, msg = undo_restore(preset)
-        if ok:
-            self.rewind_cursor.pop(pid, None)
-        self.toast.show(msg, kind="ok" if ok else "error")
-        self.set_status(msg)
-        if self.selected_id == pid:
-            self.render_content()
+
+        def work():
+            return undo_restore(preset)
+
+        def on_done(result):
+            ok, msg, _slot = result
+            if ok:
+                self.rewind_cursor.pop(pid, None)
+            self.toast.show(msg, kind="ok" if ok else "error")
+            self.set_status(msg)
+            if self.selected_id == pid:
+                self.render_content()
+
+        self._run_io(pid, work, on_done, busy_title="Undo already in progress")
 
     def do_restore_original(self, preset):
         self.after(0, lambda: self._do_restore_original_main(preset["id"]))
@@ -4313,21 +4628,29 @@ class App(tk.Tk):
             self, "Restore original save",
             f"Put the save folder for '{preset['name']}' back exactly as it was before "
             f"QSave's first save ({when})?\n\n"
-            "Your current live save is snapshotted first, so this is still undoable.",
+            "Your current live save is snapshotted first, so this is still undoable.\n"
+            "If the game is running, close it first so its files aren't locked.",
             confirm_text="Restore original", danger=True)
         if not confirmed:
             return
-        ok, msg = restore_original(preset, make_undo=self.settings.get("safety_snapshot", True))
-        if ok:
-            self.rewind_cursor.pop(pid, None)
-            if self.settings.get("sounds", True):
-                play_wav(SND_RESTORE)
-        elif self.settings.get("sounds", True):
-            play_wav(SND_ERROR)
-        self.toast.show(msg, kind="ok" if ok else "error")
-        self.set_status(msg)
-        if self.selected_id == pid:
-            self.render_content()
+
+        def work():
+            return restore_original(preset, make_undo=self.settings.get("safety_snapshot", True))
+
+        def on_done(result):
+            ok, msg, _slot = result
+            if ok:
+                self.rewind_cursor.pop(pid, None)
+                if self.settings.get("sounds", True):
+                    play_wav(SND_RESTORE)
+            elif self.settings.get("sounds", True):
+                play_wav(SND_ERROR)
+            self.toast.show(msg, kind="ok" if ok else "error")
+            self.set_status(msg)
+            if self.selected_id == pid:
+                self.render_content()
+
+        self._run_io(pid, work, on_done, busy_title="Restore already in progress")
 
     def rewind(self, preset):
         """Restore the next-older save relative to the current rewind cursor."""
@@ -4348,14 +4671,30 @@ class App(tk.Tk):
             return
         cur = self.rewind_cursor.get(pid, -1)
         new_cur = max(0, min(len(history) - 1, cur + direction))
-        self.rewind_cursor[pid] = new_cur
         target = history[new_cur]
-        ok, msg, _slot = restore_slot(preset, target["slot"],
-                                      make_undo=self.settings.get("safety_snapshot", True) and cur == -1)
-        self.toast.show(msg, kind="ok" if ok else "error")
-        self.set_status(msg)
-        if self.selected_id == pid:
-            self.render_content()
+        make_undo = self.settings.get("safety_snapshot", True) and cur == -1
+
+        def work():
+            return restore_slot(preset, target["slot"], make_undo=make_undo)
+
+        def on_done(result):
+            ok, msg, _slot = result
+            if ok:
+                # Only advance the cursor once the restore really succeeded —
+                # a failed restore must not silently move our position in the
+                # history (it used to, which also made the next attempt skip
+                # its safety snapshot because it thought a rewind was already
+                # in progress).
+                self.rewind_cursor[pid] = new_cur
+                # Give some on-screen indication of where in the history the
+                # user just landed; the cursor itself is otherwise invisible.
+                msg = f"{msg}  ·  history position {new_cur + 1}/{len(history)}"
+            self.toast.show(msg, kind="ok" if ok else "error")
+            self.set_status(msg)
+            if self.selected_id == pid:
+                self.render_content()
+
+        self._run_io(pid, work, on_done, busy_title="Rewind already in progress")
 
     def _capture_screenshot_hidden(self, path):
         hide = self.settings.get("hide_window_for_capture", True)
@@ -4406,7 +4745,15 @@ class App(tk.Tk):
         self.refresh_sidebar()
 
     def save_all(self):
-        save_config(self.config_data)
+        # A config that can't be written (read-only folder, disk error) must
+        # not fail silently forever — warn once so the user knows their
+        # presets/settings are not being persisted.
+        if not save_config(self.config_data) and not self._config_warned:
+            self._config_warned = True
+            self.toast.show("Settings could not be saved",
+                            f"Writing {os.path.basename(CONFIG_FILE)} failed — "
+                            "check the QSave folder is writable.",
+                            kind="error")
 
     def set_status(self, text):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -4469,6 +4816,15 @@ class App(tk.Tk):
     def _on_window_focus_out(self, _e=None):
         self._window_has_focus = False
 
+    def _on_window_map(self, event):
+        if event.widget is self:
+            self._window_mapped = True
+
+    def _on_window_unmap(self, event):
+        if event.widget is self:
+            self._window_mapped = False
+            self._window_has_focus = False   # an unmapped window can't hold focus
+
     def _window_focused(self):
         # focus_get()/focus_displayof() are queried from the keyboard hook
         # thread and are unreliable there; worse, hiding + re-showing the
@@ -4476,13 +4832,14 @@ class App(tk.Tk):
         # used to make the NEXT hotkey press get swallowed (the "press End
         # twice" bug). Real FocusIn/FocusOut events plus a short grace
         # period after a capture fix both problems.
+        #
+        # Visibility comes from <Map>/<Unmap> flags instead of self.state():
+        # this method runs on the keyboard hook thread, and Tk calls like
+        # state() must never happen off the main thread.
         if time.time() < getattr(self, "_focus_grace_until", 0.0):
             return False
-        try:
-            if self.state() in ("withdrawn", "iconic"):
-                return False
-        except Exception:
-            pass
+        if not getattr(self, "_window_mapped", True):
+            return False
         return bool(getattr(self, "_window_has_focus", False))
 
     def _accept_hotkey(self, name, min_gap=0.25):
@@ -4521,8 +4878,14 @@ class App(tk.Tk):
                 key = (preset.get(key_field) or "").strip().lower()
                 if not key:
                     continue
-                if key in seen and seen[key] != pid:
-                    conflicts.append(key)
+                if key in seen:
+                    if seen[key] != pid:
+                        # Two presets claim the same key. Binding both used to
+                        # make one physical keypress fire *both* games' actions
+                        # at once — instead the first game keeps the key and
+                        # later claims are skipped (and reported below).
+                        conflicts.append(f"{key} ({preset['name']})")
+                    continue
                 seen[key] = pid
                 try:
                     if action == "quicksave":
@@ -4534,7 +4897,8 @@ class App(tk.Tk):
                     print(f"Failed to bind '{key}' for '{preset['name']}': {e}")
         if conflicts:
             self.toast.show("Hotkey conflict",
-                            f"Duplicate key(s): {', '.join(sorted(set(conflicts)))}", kind="warn")
+                            f"Ignored duplicate binding(s): {', '.join(sorted(set(conflicts)))} — "
+                            "the first game keeps the key.", kind="warn")
 
     def _make_quicksave_cb(self, pid):
         def cb():
@@ -4584,14 +4948,18 @@ class App(tk.Tk):
             if not key:
                 continue
             try:
-                h = keyboard.add_hotkey(key, self._guarded(fn, key_name == "pause_toggle"))
+                h = keyboard.add_hotkey(key, self._guarded(fn, key_name, key_name == "pause_toggle"))
                 self.global_hotkey_handles.append(h)
             except Exception as e:
                 print(f"Failed to bind global hotkey '{key}': {e}")
 
-    def _guarded(self, fn, always=False):
+    def _guarded(self, fn, key_name, always=False):
         def cb():
             if not always and not self._hotkeys_should_fire():
+                return
+            # Debounce duplicate deliveries of the same physical press for
+            # global hotkeys too — per-preset hotkeys already get this.
+            if not self._accept_hotkey("global:" + key_name):
                 return
             self.after(0, fn)
         return cb
@@ -4653,34 +5021,61 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ #
     # Game-launch detection
     # ------------------------------------------------------------------ #
+    GAME_WATCH_MS = 4000
+
     def _start_game_watch_loop(self):
         if self.game_watch_job:
             try:
                 self.after_cancel(self.game_watch_job)
             except Exception:
                 pass
-        self.game_watch_job = self.after(4000, self._game_watch_tick)
+        self.game_watch_job = self.after(self.GAME_WATCH_MS, self._game_watch_tick)
 
     def _game_watch_tick(self):
-        if psutil is not None:
+        if psutil is None or self._game_scan_running:
+            # No psutil, or the previous scan is still running — don't pile
+            # up scans, just reschedule.
+            self._start_game_watch_loop()
+            return
+        self._game_scan_running = True
+        # Snapshot what to check on the main thread; the slow enumeration of
+        # every running process then happens off it (it used to stutter the
+        # UI every few seconds).
+        targets = [(p["id"], (p.get("game_exe") or "").strip()) for p in list(self.presets)]
+
+        def runner():
+            states = {}
             try:
-                self._check_game_processes()
+                for pid, exe in targets:
+                    if exe:
+                        states[pid] = self._is_exe_running(exe)
             except Exception:
                 pass
-        self._start_game_watch_loop()
+            try:
+                self.after(0, lambda: self._apply_game_states(states))
+            except Exception:
+                self._game_scan_running = False
 
-    def _check_game_processes(self):
-        for preset in self.presets:
-            pid = preset["id"]
-            exe = (preset.get("game_exe") or "").strip()
-            if not exe:
-                self._exe_was_running.pop(pid, None)
-                continue
-            is_running = self._is_exe_running(exe)
-            was_running = self._exe_was_running.get(pid, False)
-            self._exe_was_running[pid] = is_running
-            if is_running and not was_running:
-                self.after(0, lambda pr=preset: self._on_game_launch_detected(pr))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _apply_game_states(self, states):
+        self._game_scan_running = False
+        try:
+            for preset in self.presets:
+                pid = preset["id"]
+                exe = (preset.get("game_exe") or "").strip()
+                if not exe:
+                    self._exe_was_running.pop(pid, None)
+                    continue
+                if pid not in states:
+                    continue
+                is_running = states[pid]
+                was_running = self._exe_was_running.get(pid, False)
+                self._exe_was_running[pid] = is_running
+                if is_running and not was_running:
+                    self._on_game_launch_detected(preset)
+        finally:
+            self._start_game_watch_loop()
 
     def _is_exe_running(self, exe_path):
         target_path = os.path.normcase(os.path.abspath(exe_path))

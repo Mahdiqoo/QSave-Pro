@@ -1,0 +1,28 @@
+# --- QSave Pro runtime data (created next to qsave.py on first run) ---
+qsave_config.json
+qsave_activity.log
+qsave_activity.log.1
+QSaves/
+.qsave_sounds/
+.qsave_tmp_*
+.qsave_shot_*
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+.venv/
+venv/
+
+# --- PyInstaller artifacts ---
+QSavePro
+QSavePro.exe
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

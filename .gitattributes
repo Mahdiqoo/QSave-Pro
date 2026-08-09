@@ -1,0 +1,2 @@
+# Normalize line endings on commit so cross-platform checkouts don't churn.
+* text=auto
